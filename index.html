@@ -345,7 +345,10 @@ function lkParse(pages){
   const res={broj:'',datum:'',items:[],ukupno:NaN,uvjeti:{},napomene:[],warnings:[]};
   let state='',cur=null;
   const fin=()=>{if(cur){res.items.push(cur);cur=null;}};
-  pages.forEach((items,pi)=>{
+  const rijeci=items=>{const out=[];items.forEach(it=>{const s=it.s||'';if(!s.trim())return;const L=s.length||1;const re=/\S+/g;let m;
+    while((m=re.exec(s))) out.push({s:m[0],x:it.x+(it.w?it.w*m.index/L:m.index*4.5),y:it.y});});return out;};
+  pages.forEach((items0,pi)=>{
+    const items=rijeci(items0);
     for(const r of rtGroupLines(items)){
       const txt=r.items.map(i=>i.s).join(' ').replace(/\s+/g,' ').trim();if(!txt) continue;
       let m;
@@ -361,15 +364,23 @@ function lkParse(pages){
       if(!state){if(/^POZ\.?\b/i.test(txt)&&/OPIS/i.test(txt)) state='tab';continue;}
       if(r.items[0].x>300&&(m=txt.match(/^UKUPNO\s*:?\s*(-?[\d.]*\d,\d{2})/i))){fin();res.ukupno=rtNum(m[1]);state='done';continue;}
       const first=r.items[0];
-      const desc=r.items.filter(i=>i.x>=40&&i.x<320).map(i=>i.s).join(' ').replace(/\s+/g,' ').trim();
-      const num=(a,b)=>r.items.filter(i=>i.x>=a&&i.x<b).map(i=>i.s).join('').trim();
-      const sir=num(320,358),vis=num(358,390),kol=num(390,432),jed=num(432,490),uk=num(490,600);
-      if(first.x<40&&(m=first.s.trim().match(/^poz\.?\s*(\S*)/i))){
-        fin();cur={poz:m[1],lines:[],sir:'',vis:'',kom:NaN,jed:NaN,uk:NaN,page:pi,yTop:r.y,yNum:null};
-        if(!cur.poz){const nx=r.items.find(i=>i.x>first.x&&i.x<40);if(nx)cur.poz=nx.s.trim();}
-        if(desc) cur.lines.push(desc);
-      } else if(cur&&desc) cur.lines.push(desc);
-      if(cur&&uk&&jed){cur.sir=sir;cur.vis=vis;cur.kom=rtNum(kol)||1;cur.jed=rtNum(jed);cur.uk=rtNum(uk);cur.yNum=r.y;}
+      const tok=r.items.slice();
+      // brojevi na kraju reda: [šir, vis,] kol, jed. cijena, ukupno
+      const isN=t=>/^-?[\d.]*\d(,\d+)?$/.test(t);const nums=[];
+      while(tok.length&&isN(tok[tok.length-1].s)&&tok[tok.length-1].x>300) nums.unshift(tok.pop().s);
+      let pozStart=false;
+      if(first.x<40&&(m=first.s.trim().match(/^poz\.?(\S*)$/i))){
+        tok.shift();let poz=m[1];
+        if(!poz&&tok[0]&&/^\d+[a-z]?$/i.test(tok[0].s)&&tok[0].x<60) poz=tok.shift().s;
+        fin();cur={poz,lines:[],sir:'',vis:'',kom:NaN,jed:NaN,uk:NaN,page:pi,yTop:r.y,yNum:null};pozStart=true;
+      }
+      const desc=tok.map(i=>i.s).join(' ').trim();
+      if(cur&&desc) cur.lines.push(desc);
+      if(cur&&nums.length>=3){
+        const n=nums.slice(-5);const uk=n.pop(),jed=n.pop(),kol=n.pop();
+        cur.kom=rtNum(kol)||1;cur.jed=rtNum(jed);cur.uk=rtNum(uk);cur.yNum=r.y;
+        if(n.length===2){cur.sir=n[0];cur.vis=n[1];}else if(n.length===1){cur.sir=n[0];}
+      }
     }
   });
   fin();
@@ -436,7 +447,7 @@ function save(){LS.set('rt_draft',S);}
 if(window.pdfjsLib) pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 async function pdfLoad(file){
   const doc=await pdfjsLib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise;const pages=[];
-  for(let p=1;p<=doc.numPages;p++){const tc=await (await doc.getPage(p)).getTextContent();pages.push(tc.items.map(i=>({s:i.str,x:i.transform[4],y:i.transform[5]})));}
+  for(let p=1;p<=doc.numPages;p++){const tc=await (await doc.getPage(p)).getTextContent();pages.push(tc.items.map(i=>({s:i.str,x:i.transform[4],y:i.transform[5],w:i.width||0})));}
   return {doc,pages};
 }
 async function pdfPages(file){return (await pdfLoad(file)).pages;}
@@ -460,47 +471,53 @@ function prevedeniNaziv(it){
   else if(/^KP-/i.test(n)){n='Plise komarnik '+n;specs=specs.filter(s=>!/^Plise KOMARNIK tip/i.test(s));}
   return {n,specs};
 }
+function prepoznaj(pages){
+  const t=(pages[0]||[]).map(i=>i.s).join(' ');
+  if(/LukAl|Mladen A\.\s*Šarić/i.test(t)) return 'lukal';
+  if(/Ponuda\s+F-|ROLTEK/i.test(t)) return 'roltek';
+  return '';
+}
 async function uvezi(files){
-  const D=dobOf(S.dob);
-  if(D.parser!=='roltek'&&D.parser!=='lukal'){toast('Za '+D.naziv+' automatsko čitanje PDF-a još nije postavljeno – dodaj stavke ručno');return;}
-  if(D.parser==='lukal') return uveziLukal(files,D);
   if(!window.pdfjsLib){toast('PDF čitač se nije učitao – provjeri internet');return;}
   for(const f of files){
     try{
-      const res=rtParse(await pdfPages(f));
-      if(!res.items.length){toast('U '+f.name+' nisam našao stavke');continue;}
-      res.items.forEach(it=>{const p=prevedeniNaziv(it);S.rows.push({id:uid(),poz:it.poz,naziv:p.n,dim:it.dim,specs:p.specs,kom:it.kom,nab:it.nabJed,marza:'',calc:it.calc,prazno:!!it.prazno,izvor:res.broj,dob:D.id});});
-      if(res.dostava>0) S.rows.push({id:uid(),poz:'',naziv:'Dostava i ugradnja',dim:'',specs:[],kom:1,nab:res.dostava,marza:0,calc:[],izvor:res.broj});
-      const sum=res.items.reduce((a,i)=>a+(i.nabUk||0),0);
-      S.refs.push({broj:res.broj,datum:res.datum,valjanost:res.valjanost,projekt:res.projekt,n:res.items.length,sum:r2(sum),rt:res.rtUkupno,dostava:res.dostava,warn:res.warnings});
-      if(res.projekt&&!S.kupac.objekt) S.kupac.objekt=res.projekt;
-      toast('Učitano '+res.items.length+' stavki iz '+res.broj);
+      const {doc,pages}=await pdfLoad(f);
+      let D=dobOf(S.dob);const pr=prepoznaj(pages);
+      if(pr&&pr!==D.parser){const nd=cfg.dob.find(d=>d.parser===pr);if(nd){S.dob=nd.id;D=nd;toast('Prepoznata ponuda: '+nd.naziv);}}
+      if(D.parser==='lukal') uveziLukal(f,doc,pages,D);
+      else if(D.parser==='roltek') uveziRoltek(f,pages,D);
+      else toast('Za '+D.naziv+' automatsko čitanje PDF-a još nije postavljeno – dodaj stavke ručno');
+      await (window.__lkP||Promise.resolve());
     }catch(e){console.error(e);toast('Greška kod čitanja '+f.name);}
   }
   save();renderAll();
 }
-async function uveziLukal(files,D){
-  if(!window.pdfjsLib){toast('PDF čitač se nije učitao – provjeri internet');return;}
-  for(const f of files){
-    try{
-      const {doc,pages}=await pdfLoad(f);const res=lkParse(pages);
-      if(!res.items.length){toast('U '+f.name+' nisam našao stavke');continue;}
-      const cache={};const broj='LukAl '+(res.broj||f.name);
-      for(const it of res.items){
-        let slika='';
-        if(it.yNum!=null&&it.yTop-it.yNum>30){try{slika=await pdfIsjecak(doc,it.page,345,it.yNum+10,505,it.yTop+8,cache);}catch(e){}}
-        const trans=/transport|dostava|prijevoz/i.test(it.naziv);
-        S.rows.push({id:uid(),poz:it.poz,naziv:trans?'Transport i dostava':it.naziv,dim:it.dim,specs:it.specs,kom:it.kom,nab:it.jed,marza:trans?0:'',calc:[],slika,izvor:broj,dob:D.id});
-      }
-      const sum=r2(res.items.reduce((a,i)=>a+(i.uk||0),0));
-      const u=res.uvjeti;const uv=[u.rok&&'rok '+u.rok,u.placanje&&'plaćanje '+u.placanje,u.opcija&&'opcija '+u.opcija].filter(Boolean).join(' · ');
-      S.refs.push({broj,datum:res.datum,n:res.items.length,sum,rt:res.ukupno,dostava:0,warn:res.warnings,uvjeti:uv,dob:D.id});
-      if(res.napomene.length&&!S.napomene) S.napomene=res.napomene.join('\n');
-      toast('Učitano '+res.items.length+' stavki iz '+broj);
-    }catch(e){console.error(e);toast('Greška kod čitanja '+f.name);}
-  }
-  save();renderAll();
+function uveziRoltek(f,pages,D){
+  const res=rtParse(pages);
+  if(!res.items.length){toast('U '+f.name+' nisam našao stavke');return;}
+  res.items.forEach(it=>{const p=prevedeniNaziv(it);S.rows.push({id:uid(),poz:it.poz,naziv:p.n,dim:it.dim,specs:p.specs,kom:it.kom,nab:it.nabJed,marza:'',calc:it.calc,prazno:!!it.prazno,izvor:res.broj,dob:D.id});});
+  if(res.dostava>0) S.rows.push({id:uid(),poz:'',naziv:'Dostava i ugradnja',dim:'',specs:[],kom:1,nab:res.dostava,marza:0,calc:[],izvor:res.broj});
+  const sum=res.items.reduce((a,i)=>a+(i.nabUk||0),0);
+  S.refs.push({broj:res.broj,datum:res.datum,valjanost:res.valjanost,projekt:res.projekt,n:res.items.length,sum:r2(sum),rt:res.rtUkupno,dostava:res.dostava,warn:res.warnings});
+  if(res.projekt&&!S.kupac.objekt) S.kupac.objekt=res.projekt;
+  toast('Učitano '+res.items.length+' stavki iz '+res.broj);
 }
+function uveziLukal(f,doc,pages,D){window.__lkP=(async()=>{
+  const res=lkParse(pages);
+  if(!res.items.length){toast('U '+f.name+' nisam našao stavke');return;}
+  const cache={};const broj='LukAl '+(res.broj||f.name);
+  for(const it of res.items){
+    let slika='';
+    if(it.yNum!=null&&it.yTop-it.yNum>30){try{slika=await pdfIsjecak(doc,it.page,345,it.yNum+10,505,it.yTop+8,cache);}catch(e){}}
+    const trans=/transport|dostava|prijevoz/i.test(it.naziv);
+    S.rows.push({id:uid(),poz:it.poz,naziv:trans?'Transport i dostava':it.naziv,dim:it.dim,specs:it.specs,kom:it.kom,nab:it.jed,marza:trans?0:'',calc:[],slika,izvor:broj,dob:D.id});
+  }
+  const sum=r2(res.items.reduce((a,i)=>a+(i.uk||0),0));
+  const u=res.uvjeti;const uv=[u.rok&&'rok '+u.rok,u.placanje&&'plaćanje '+u.placanje,u.opcija&&'opcija '+u.opcija].filter(Boolean).join(' · ');
+  S.refs.push({broj,datum:res.datum,n:res.items.length,sum,rt:res.ukupno,dostava:0,warn:res.warnings,uvjeti:uv,dob:D.id});
+  if(res.napomene.length&&!S.napomene) S.napomene=res.napomene.join('\n');
+  toast('Učitano '+res.items.length+' stavki iz '+broj);
+})();}
 const drop=$('drop');
 drop.onclick=()=>$('fPdf').click();
 $('fPdf').onchange=e=>{uvezi([...e.target.files]);e.target.value='';};
